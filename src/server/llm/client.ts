@@ -1,11 +1,13 @@
 import Groq from "groq-sdk";
 import { z } from "zod";
 
-export const GROQ_MODEL = process.env.GROQ_MODEL || "llama-3.3-70b-versatile";
+export const DEFAULT_GROQ_MODEL = "openai/gpt-oss-120b";
+export const GROQ_MODEL = process.env.GROQ_MODEL || DEFAULT_GROQ_MODEL;
 
-const DEFAULT_TIMEOUT_MS = 15_000;
+const DEFAULT_TIMEOUT_MS = 25_000;
 const DEFAULT_MAX_RETRIES = 2;
-const DEFAULT_MAX_TOKENS = 1024;
+const DEFAULT_MAX_TOKENS = 4096;
+const REASONING_MODEL_RE = /(?:gpt-oss|qwen3|deepseek-r1)/i;
 
 export interface CompleteJSONOptions<T> {
   system: string;
@@ -88,6 +90,7 @@ export class GroqLLMClient implements LLMClient {
             model: this.model,
             temperature: 0,
             max_completion_tokens: opts.maxTokens ?? DEFAULT_MAX_TOKENS,
+            ...(REASONING_MODEL_RE.test(this.model) ? { reasoning_effort: "low" as const } : {}),
             messages: [
               { role: "system", content: opts.system },
               { role: "user", content: opts.user },

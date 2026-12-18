@@ -368,4 +368,197 @@ describe("labelSlots", () => {
       expect(bySlot[slot].status).toBe("missing");
     }
   });
+
+  it("marks unclear when claim.value contradicts agreed probe normalized reading", () => {
+    const text = "Budget: $500 for a landing page";
+    const schema = makeSchema(["budget"]);
+    const claims: RawClaim[] = [
+      { slot: "budget", value: "$10,000", quote: "Budget: $500", start: 0, end: 12 },
+    ];
+    const probe: ProbeSlot[] = [
+      {
+        slot: "budget",
+        a: { value: "$500", normalized: "$500", effort: 1, quote: "Budget: $500" },
+        b: { value: "$500", normalized: "$500", effort: 1, quote: "Budget: $500" },
+      },
+    ];
+
+    const { items } = labelSlots({
+      text,
+      source: "request",
+      schema,
+      claims,
+      probe,
+      vagueHits: [],
+    });
+
+    expect(items[0]).toMatchObject({
+      slot: "budget",
+      status: "unclear",
+      confirmedBy: null,
+      value: null,
+      evidence: { quote: "Budget: $500", start: 0, end: 12, source: "request" },
+    });
+    expect(items[0].spread).toBeGreaterThanOrEqual(0.25);
+  });
+
+  it("normalizes underscores in probe readings when matching claim.value", () => {
+    const text = "We need 5 pages.";
+    const schema = makeSchema(["pages"]);
+    const claims: RawClaim[] = [
+      { slot: "pages", value: "5 pages", quote: "5 pages", start: 8, end: 15 },
+    ];
+    const probe: ProbeSlot[] = [
+      {
+        slot: "pages",
+        a: { value: "5 pages", normalized: "5_pages", effort: 2, quote: "5 pages" },
+        b: { value: "5 pages", normalized: "5_pages", effort: 2, quote: "5 pages" },
+      },
+    ];
+
+    const { items } = labelSlots({
+      text,
+      source: "request",
+      schema,
+      claims,
+      probe,
+      vagueHits: [],
+    });
+
+    expect(items[0]).toMatchObject({
+      slot: "pages",
+      status: "confirmed",
+      confirmedBy: "request",
+      value: "5 pages",
+      spread: 0,
+    });
+  });
+
+  it("prefers a clean grounded claim over an earlier vague verified claim", () => {
+    const text = "Need a cheap site; Budget: $500";
+    const schema = makeSchema(["budget"]);
+    const claims: RawClaim[] = [
+      { slot: "budget", value: "cheap", quote: "cheap", start: 7, end: 12 },
+      { slot: "budget", value: "$500", quote: "Budget: $500", start: 19, end: 31 },
+    ];
+    const probe: ProbeSlot[] = [
+      {
+        slot: "budget",
+        a: { value: "$500", normalized: "$500", effort: 1, quote: "Budget: $500" },
+        b: { value: "$500", normalized: "$500", effort: 1, quote: "Budget: $500" },
+      },
+    ];
+    const vagueHits: VagueHit[] = [{ term: "cheap", start: 7, end: 12 }];
+
+    const { items } = labelSlots({
+      text,
+      source: "request",
+      schema,
+      claims,
+      probe,
+      vagueHits,
+    });
+
+    expect(items[0]).toMatchObject({
+      slot: "budget",
+      status: "confirmed",
+      confirmedBy: "request",
+      value: "$500",
+      evidence: { quote: "Budget: $500", start: 19, end: 31, source: "request" },
+      spread: 0,
+    });
+  });
+
+  it("normalizes benign punctuation, commas, dashes, and equivalent currency formatting", () => {
+    const text =
+      "Budget is $2,500 by May 15, 2027 for 3–5 pages on an e-commerce store; target ₹1,50,000 phase 2.";
+    const schema = makeSchema(["budget", "deadline", "pages", "deliverable"]);
+    const claims: RawClaim[] = [
+      { slot: "budget", value: "$2,500", quote: "$2,500", start: 10, end: 16 },
+      { slot: "deadline", value: "May 15, 2027.", quote: "May 15, 2027", start: 20, end: 32 },
+      { slot: "pages", value: "3–5 pages", quote: "3–5 pages", start: 37, end: 46 },
+      { slot: "deliverable", value: "e-commerce store", quote: "e-commerce", start: 53, end: 63 },
+    ];
+    const probe: ProbeSlot[] = [
+      {
+        slot: "budget",
+        a: { value: "$2,500", normalized: "2500_usd", effort: 2, quote: "$2,500" },
+        b: { value: "2500 dollars", normalized: "2.5k_usd", effort: 2, quote: "$2,500" },
+      },
+      {
+        slot: "deadline",
+        a: { value: "May 15 2027", normalized: "may_15_2027", effort: 2, quote: "May 15, 2027" },
+        b: { value: "May 15, 2027", normalized: "may 15, 2027", effort: 2, quote: "May 15, 2027" },
+      },
+      {
+        slot: "pages",
+        a: { value: "3-5 pages", normalized: "3-5_pages", effort: 2, quote: "3–5 pages" },
+        b: { value: "3 to 5 pages", normalized: "3 - 5 pages", effort: 2, quote: "3–5 pages" },
+      },
+      {
+        slot: "deliverable",
+        a: {
+          value: "e-commerce store",
+          normalized: "e_commerce_store",
+          effort: 2,
+          quote: "e-commerce",
+        },
+        b: {
+          value: "ecommerce store",
+          normalized: "e commerce store",
+          effort: 2,
+          quote: "e-commerce",
+        },
+      },
+    ];
+
+    const { items } = labelSlots({
+      text,
+      source: "request",
+      schema,
+      claims,
+      probe,
+      vagueHits: [],
+    });
+
+    expect(items.map((i) => ({ slot: i.slot, status: i.status }))).toEqual([
+      { slot: "budget", status: "confirmed" },
+      { slot: "deadline", status: "confirmed" },
+      { slot: "pages", status: "confirmed" },
+      { slot: "deliverable", status: "confirmed" },
+    ]);
+  });
+
+  it("never collapses distinct values, ranges, or currencies (holds D-3 unsupportedConfirmedRate === 0)", () => {
+    const text = "Need 5 pages for €500 or $500.";
+    const schema = makeSchema(["pages", "budget"]);
+    const claims: RawClaim[] = [
+      { slot: "pages", value: "5 pages", quote: "5 pages", start: 5, end: 12 },
+      { slot: "budget", value: "€500", quote: "€500", start: 17, end: 21 },
+    ];
+    const probe: ProbeSlot[] = [
+      {
+        slot: "pages",
+        a: { value: "5 to 10 pages", normalized: "5_to_10_pages", effort: 2, quote: "5 pages" },
+        b: { value: "5 to 10 pages", normalized: "5_to_10_pages", effort: 3, quote: "5 pages" },
+      },
+      {
+        slot: "budget",
+        a: { value: "$500", normalized: "500_usd", effort: 1, quote: "$500" },
+        b: { value: "$500", normalized: "500_usd", effort: 1, quote: "$500" },
+      },
+    ];
+
+    const { items } = labelSlots({
+      text,
+      source: "request",
+      schema,
+      claims,
+      probe,
+      vagueHits: [],
+    });
+
+    expect(items[0].status).toBe("unclear");
+    expect(items[1].status).toBe("unclear");
+  });
 });

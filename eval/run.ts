@@ -2,15 +2,23 @@
 import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import type { ProbeSlot, RawClaim } from "@/contracts";
-import { extractClaims } from "@/server/llm/extractor";
-import { runProbe } from "@/server/llm/probe";
 import { labelSlots } from "@/server/pipeline/labeler";
+import { runExtractAndProbe } from "@/server/pipeline/llm-stages";
 import { findVagueTerms, parseEntities } from "@/server/pipeline/rules";
 import { segment } from "@/server/pipeline/segmenter";
 import { getLexicon, getSchema } from "@/shared/data";
-import { type CaseEvalResult, computeEvalSummary, GoldCase } from "./metrics";
+import {
+  type CaseEvalResult,
+  computeEvalSummary,
+  formatSafeEvalError,
+  GoldCase,
+  matchesOnlyCase,
+  parseEvalArgs,
+} from "./metrics";
 
 async function main() {
+  const startedAt = Date.now();
+  const { only } = parseEvalArgs(process.argv.slice(2));
   const dir = "data/eval/gold";
   const files = existsSync(dir)
     ? readdirSync(dir)
@@ -23,14 +31,31 @@ async function main() {
     return;
   }
 
-  const lexicon = getLexicon();
-  const useLlm = Boolean(process.env.GROQ_API_KEY?.trim());
-  const results: CaseEvalResult[] = [];
-
+  const cases: Array<{ file: string; gold: GoldCase }> = [];
   for (const file of files) {
     const raw = JSON.parse(readFileSync(join(dir, file), "utf8"));
     const gold = GoldCase.parse(raw);
+    if (!only || matchesOnlyCase(file, gold.id, only)) {
+      cases.push({ file, gold });
+    }
+  }
 
+  if (cases.length === 0) {
+    console.error(`eval: no gold case matched --only ${only}`);
+    process.exitCode = 1;
+    return;
+  }
+
+  const lexicon = getLexicon();
+  const useLlm = Boolean(process.env.GROQ_API_KEY?.trim());
+  if (!useLlm && existsSync(".env.local")) {
+    console.warn(
+      "eval: GROQ_API_KEY is unset; running in rules_only mode (use `npm run eval:full` to load .env.local).",
+    );
+  }
+  const results: CaseEvalResult[] = [];
+
+  for (const { gold } of cases) {
     try {
       segment(gold.text);
       const vagueHits = findVagueTerms(gold.text, lexicon);
@@ -40,10 +65,12 @@ async function main() {
       let claims: RawClaim[] = [];
       let probe: ProbeSlot[] = [];
       if (useLlm) {
-        [claims, probe] = await Promise.all([
-          extractClaims(gold.text, schema),
-          runProbe(gold.text, schema),
-        ]);
+        const llm = await runExtractAndProbe(gold.text, schema);
+        if (llm.mode !== "full") {
+          throw llm.extractError;
+        }
+        claims = llm.claims;
+        probe = llm.probe;
       }
 
       const { items } = labelSlots({
@@ -56,7 +83,8 @@ async function main() {
       });
 
       results.push({ id: gold.id, text: gold.text, items, labels: gold.labels });
-    } catch {
+    } catch (err) {
+      console.error(`eval case ${gold.id} crashed: ${formatSafeEvalError(err)}`);
       results.push({
         id: gold.id,
         text: gold.text,
@@ -77,6 +105,7 @@ async function main() {
         unsupportedConfirmedRate: Number(summary.unsupportedConfirmedRate.toFixed(4)),
         missingRecall: Number(summary.missingRecall.toFixed(4)),
         kappa: Number(summary.kappa.toFixed(4)),
+        durationMs: Math.max(0, Date.now() - startedAt),
       },
       null,
       2,

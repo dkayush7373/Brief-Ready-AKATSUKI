@@ -20,8 +20,63 @@ export type LabelInput = {
   vagueHits: VagueHit[];
 };
 
-function normalizeValue(value: string | null): string {
-  return value ? value.trim().replace(/\s+/g, " ").toLowerCase() : "";
+const CURRENCY_EXPAND_RE = /\b(usd|eur|gbp|inr|cad|aud|nzd|sgd|hkd)\s+(\d+(?:\.\d+)?)\s*([km])\b/g;
+const CURRENCY_SUFFIX_EXPAND_RE =
+  /\b(\d+(?:\.\d+)?)\s*([km])\s+(usd|eur|gbp|inr|cad|aud|nzd|sgd|hkd)\b/g;
+
+function expandCurrencyShorthand(numText: string, suffix: string): string {
+  const num = Number(numText);
+  if (!Number.isFinite(num)) return `${numText}${suffix}`;
+  const multiplier = suffix === "m" ? 1_000_000 : 1_000;
+  return String(Math.round(num * multiplier * 100) / 100);
+}
+
+/**
+ * Canonicalizes benign formatting differences (case, outer quotes/trailing punctuation,
+ * thousands commas, underscores/dashes, and equivalent currency symbols/codes)
+ * while preserving numbers, ranges, units, and distinct currencies (D-3).
+ */
+export function normalizeValue(value: string | null): string {
+  if (!value) return "";
+  return value
+    .normalize("NFKC")
+    .trim()
+    .toLowerCase()
+    .replace(/^["'“”‘’]+|["'“”‘’]+$/g, "")
+    .replace(/[.,;:!?]+$/g, "")
+    .replace(/(?<=\d),(?=\d{3}(?:,\d{3})*(?!\d))/g, "")
+    .replace(/(?<=\d),(?=\d{2},\d{3}(?!\d))/g, "")
+    .replace(/(?<=\d)\.00(?![.\d])/g, "")
+    .replace(/,(?!\d)|(?<!\d),/g, " ")
+    .replace(/[\s_\u2010-\u2015\u2212-]+/g, " ")
+    .replace(/\$\s*(\d+(?:\.\d+)?(?:\s*[km])?)\s+(cad|aud|nzd|sgd|hkd)\b/g, "$1 $2")
+    .replace(/\b(?:us|usd)\s*\$/g, " usd ")
+    .replace(/\b(?:ca|cad|c)\s*\$/g, " cad ")
+    .replace(/\b(?:au|aud|a)\s*\$/g, " aud ")
+    .replace(/\b(?:nz|nzd)\s*\$/g, " nzd ")
+    .replace(/\b(?:sg|sgd)\s*\$/g, " sgd ")
+    .replace(/\b(?:hk|hkd)\s*\$/g, " hkd ")
+    .replace(/\$/g, " usd ")
+    .replace(/€/g, " eur ")
+    .replace(/£/g, " gbp ")
+    .replace(/₹/g, " inr ")
+    .replace(/(?:\brs\.?(?=\s*\d)|(?<=\d\s*)rs(?:\.(?=\s|$)|\b))/g, " inr ")
+    .replace(/\b(?:us\s+)?dollars?\b/g, " usd ")
+    .replace(/\beuros?\b/g, " eur ")
+    .replace(/\bpounds?\b/g, " gbp ")
+    .replace(/\brupees?\b/g, " inr ")
+    .replace(/\s+/g, " ")
+    .trim()
+    .replace(/\b(usd|eur|gbp|inr|cad|aud|nzd|sgd|hkd)\s+\1\b/g, "$1")
+    .replace(CURRENCY_EXPAND_RE, (_, cur: string, num: string, suf: string) => {
+      return `${expandCurrencyShorthand(num, suf)} ${cur}`;
+    })
+    .replace(CURRENCY_SUFFIX_EXPAND_RE, (_, num: string, suf: string, cur: string) => {
+      return `${expandCurrencyShorthand(num, suf)} ${cur}`;
+    })
+    .replace(/\b(usd|eur|gbp|inr|cad|aud|nzd|sgd|hkd)\s+(\d+(?:\.\d+)?)\b/g, "$2 $1")
+    .replace(/\s+/g, " ")
+    .trim();
 }
 
 function readersAgree(probeSlot: ProbeSlot | undefined): boolean {
@@ -29,6 +84,12 @@ function readersAgree(probeSlot: ProbeSlot | undefined): boolean {
   const a = normalizeValue(probeSlot.a.normalized);
   const b = normalizeValue(probeSlot.b.normalized);
   return a.length > 0 && b.length > 0 && a === b;
+}
+
+function claimMatchesProbe(claim: RawClaim, probeSlot: ProbeSlot | undefined): boolean {
+  if (!probeSlot || !readersAgree(probeSlot)) return false;
+  const claimValue = normalizeValue(claim.value);
+  return claimValue.length > 0 && claimValue === normalizeValue(probeSlot.a.normalized);
 }
 
 function quoteHasVagueTerm(evidence: Evidence, vagueHits: VagueHit[]): boolean {
@@ -67,6 +128,19 @@ function missingSpread(probeSlot: ProbeSlot | undefined): number {
   return computeSpread(probeSlot.a, probeSlot.b);
 }
 
+type VerifiedCandidate = {
+  claim: RawClaim;
+  evidence: Evidence;
+  vague: boolean;
+  groundedWithProbe: boolean;
+};
+
+function candidateRank(c: VerifiedCandidate): number {
+  if (!c.vague && c.groundedWithProbe) return 2;
+  if (!c.vague) return 1;
+  return 0;
+}
+
 /** Stage 6, docs/PIPELINE.md flowchart. Code decides every label; never the model. */
 export function labelSlots(input: LabelInput): { items: LedgerItem[]; rejected: RejectedClaim[] } {
   const claimsBySlot = new Map<string, RawClaim[]>();
@@ -88,7 +162,7 @@ export function labelSlots(input: LabelInput): { items: LedgerItem[]; rejected: 
     const probeSlot = probeBySlot.get(slotDef.id);
     const readings = formatReadings(probeSlot);
 
-    let verified: { claim: RawClaim; evidence: Evidence } | null = null;
+    let verified: VerifiedCandidate | null = null;
     for (const claim of slotClaims) {
       if (!claim.value.trim()) continue;
       const evidence = verifyQuote(input.text, claim, input.source);
@@ -100,11 +174,20 @@ export function labelSlots(input: LabelInput): { items: LedgerItem[]; rejected: 
         });
         continue;
       }
-      if (!verified) verified = { claim, evidence };
+      const vague = quoteHasVagueTerm(evidence, input.vagueHits);
+      const candidate: VerifiedCandidate = {
+        claim,
+        evidence,
+        vague,
+        groundedWithProbe: !vague && claimMatchesProbe(claim, probeSlot),
+      };
+      if (!verified || candidateRank(candidate) > candidateRank(verified)) {
+        verified = candidate;
+      }
     }
 
     if (verified) {
-      if (quoteHasVagueTerm(verified.evidence, input.vagueHits)) {
+      if (verified.vague) {
         return {
           slot: slotDef.id,
           label: slotDef.label,
@@ -117,7 +200,7 @@ export function labelSlots(input: LabelInput): { items: LedgerItem[]; rejected: 
         };
       }
 
-      if (readersAgree(probeSlot)) {
+      if (verified.groundedWithProbe) {
         return {
           slot: slotDef.id,
           label: slotDef.label,

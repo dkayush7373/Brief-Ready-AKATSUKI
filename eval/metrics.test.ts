@@ -1,6 +1,13 @@
 import { describe, expect, it } from "vitest";
 import type { LedgerItem } from "@/contracts";
-import { cohensKappa, computeEvalSummary, GoldCase } from "./metrics";
+import {
+  cohensKappa,
+  computeEvalSummary,
+  formatSafeEvalError,
+  GoldCase,
+  matchesOnlyCase,
+  parseEvalArgs,
+} from "./metrics";
 
 const item = (
   slot: string,
@@ -98,5 +105,29 @@ describe("computeEvalSummary", () => {
         labels: { deliverable: "confirmed", budget: "missing" },
       }),
     ).not.toThrow();
+  });
+
+  it("formats error name/status/code safely without leaking message text or secrets", () => {
+    const apiErr = Object.assign(new Error("SECRET_CLIENT_TEXT gsk_1234567890abcdef"), {
+      status: 400,
+      code: "json_validate_failed",
+    });
+    apiErr.name = "BadRequestError";
+    const formatted = formatSafeEvalError(apiErr);
+    expect(formatted).toBe("BadRequestError status=400 code=json_validate_failed");
+    expect(formatted).not.toContain("SECRET_CLIENT_TEXT");
+    expect(formatted).not.toContain("gsk_");
+  });
+
+  it("parses --only CLI flag and matches gold cases by id or file prefix", () => {
+    expect(parseEvalArgs([])).toEqual({ only: undefined });
+    expect(parseEvalArgs(["--", "--only", "001"])).toEqual({ only: "001" });
+    expect(parseEvalArgs(["--only=016-edge-emptyish"])).toEqual({ only: "016-edge-emptyish" });
+    expect(() => parseEvalArgs(["--only"])).toThrow(/--only/);
+    expect(() => parseEvalArgs(["--only="])).toThrow(/--only=/);
+
+    expect(matchesOnlyCase("001-bakery.json", "001", "001")).toBe(true);
+    expect(matchesOnlyCase("001-bakery.json", "001", "001-bakery")).toBe(true);
+    expect(matchesOnlyCase("010-other.json", "010", "001")).toBe(false);
   });
 });

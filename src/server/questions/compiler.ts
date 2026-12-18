@@ -11,15 +11,30 @@ interface Candidate {
 
 function resolveOptions(item: LedgerItem, slotDef: SlotDef): string[] {
   if (item.status === "unclear" && item.readings) {
-    const readingOptions = [item.readings.A, item.readings.B].filter((r): r is string =>
-      Boolean(r && r.trim().length > 0),
-    );
+    const readingOptions = [item.readings.A, item.readings.B]
+      .filter((r): r is string => Boolean(r && r.trim().length > 0))
+      .map((r) => {
+        const clean = r.replace(/\s+/g, " ").trim();
+        return clean.length > 60 ? `${clean.slice(0, 57).trimEnd()}...` : clean;
+      });
     const unique = Array.from(new Set(readingOptions));
     if (unique.length > 0) {
       return unique;
     }
   }
   return slotDef.options;
+}
+
+function formatQuestionText(primary: Candidate): { friendly: string; formal: string } {
+  const quote = primary.item.evidence?.quote?.replace(/\s+/g, " ").trim();
+  if (primary.item.status === "unclear" && quote && quote.length >= 2 && quote.length <= 40) {
+    const cleanQuote = quote.replace(/"/g, "'");
+    return {
+      friendly: `You mentioned "${cleanQuote}" — ${primary.slotDef.question.friendly}`,
+      formal: `Regarding "${cleanQuote}": ${primary.slotDef.question.formal}`,
+    };
+  }
+  return primary.slotDef.question;
 }
 
 /**
@@ -64,7 +79,7 @@ export function compileQuestions(items: LedgerItem[], schema: DecisionSchema): Q
     return {
       id: `q_${key}`,
       slots,
-      text: primary.slotDef.question,
+      text: formatQuestionText(primary),
       options: primary.options,
       score,
       mustAsk,
