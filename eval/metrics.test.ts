@@ -1,9 +1,11 @@
 import { describe, expect, it } from "vitest";
 import type { LedgerItem } from "@/contracts";
 import {
+  buildEvalReport,
   cohensKappa,
   computeEvalSummary,
   formatSafeEvalError,
+  getRateLimitRetryMs,
   GoldCase,
   matchesOnlyCase,
   parseEvalArgs,
@@ -119,15 +121,73 @@ describe("computeEvalSummary", () => {
     expect(formatted).not.toContain("gsk_");
   });
 
-  it("parses --only CLI flag and matches gold cases by id or file prefix", () => {
-    expect(parseEvalArgs([])).toEqual({ only: undefined });
-    expect(parseEvalArgs(["--", "--only", "001"])).toEqual({ only: "001" });
-    expect(parseEvalArgs(["--only=016-edge-emptyish"])).toEqual({ only: "016-edge-emptyish" });
+  it("parses --only, --delay-ms, and --report CLI flags", () => {
+    expect(parseEvalArgs([])).toEqual({ only: undefined, delayMs: 0, report: false });
+    expect(parseEvalArgs(["--", "--only", "001", "--delay-ms", "500", "--report"])).toEqual({
+      only: "001",
+      delayMs: 500,
+      report: true,
+    });
+    expect(parseEvalArgs(["--only=016-edge-emptyish", "--delay-ms=250"])).toEqual({
+      only: "016-edge-emptyish",
+      delayMs: 250,
+      report: false,
+    });
     expect(() => parseEvalArgs(["--only"])).toThrow(/--only/);
     expect(() => parseEvalArgs(["--only="])).toThrow(/--only=/);
+    expect(() => parseEvalArgs(["--delay-ms", "-1"])).toThrow(/--delay-ms/);
 
     expect(matchesOnlyCase("001-bakery.json", "001", "001")).toBe(true);
     expect(matchesOnlyCase("001-bakery.json", "001", "001-bakery")).toBe(true);
     expect(matchesOnlyCase("010-other.json", "010", "001")).toBe(false);
+  });
+
+  it("builds confusion matrix, classifier accuracy, and top mismatches in buildEvalReport", () => {
+    const text = "Build a website quickly";
+    const report = buildEvalReport([
+      {
+        id: "001",
+        text,
+        expectedProjectType: "website",
+        predictedProjectType: "website",
+        durationMs: 120,
+        labels: { deliverable: "confirmed", deadline: "unclear", budget: "missing" },
+        items: [
+          item("deliverable", "confirmed", {
+            quote: "website",
+            start: 8,
+            end: 15,
+            source: "request",
+          }),
+          item("deadline", "missing"),
+          item("budget", "missing"),
+        ],
+      },
+    ]);
+
+    expect(report.classifierCorrect).toBe(1);
+    expect(report.classifierTotal).toBe(1);
+    expect(report.confusionMatrix.confirmed.confirmed).toBe(1);
+    expect(report.confusionMatrix.unclear.missing).toBe(1);
+    expect(report.topConfusions).toEqual([{ mismatch: "deadline:unclear->missing", count: 1 }]);
+    expect(report.latencyMs).toEqual({ p50: 120, p95: 120, max: 120 });
+  });
+
+  it("extracts retry delay for 429 TPM throttling and rejects daily RPD caps", () => {
+    expect(getRateLimitRetryMs(new Error("boom"))).toBeNull();
+    expect(getRateLimitRetryMs({ status: 400 })).toBeNull();
+    expect(getRateLimitRetryMs({ status: 429 })).toBe(20_000);
+    expect(
+      getRateLimitRetryMs({
+        status: 429,
+        headers: { get: (k: string) => (k === "retry-after" ? "12" : null) },
+      }),
+    ).toBe(12_500);
+    expect(
+      getRateLimitRetryMs({
+        status: 429,
+        headers: { get: (k: string) => (k === "retry-after" ? "864" : null) },
+      }),
+    ).toBeNull();
   });
 });
